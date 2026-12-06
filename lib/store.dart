@@ -88,6 +88,11 @@ class SettingsStore {
   String get engineVariant => _prefs.getString('engineVariant') ?? 'auto';
   set engineVariant(String v) => _prefs.setString('engineVariant', v);
 
+  // Dictation mode: 'live' (continuous — speak, words appear where the
+  // cursor is) or 'single' (record once, then transcribe).
+  String get dictationMode => _prefs.getString('dictationMode') ?? 'live';
+  set dictationMode(String v) => _prefs.setString('dictationMode', v);
+
   // Custom model storage folder (empty = default Documents/UrVoice/models)
   String get modelDir => _prefs.getString('modelDir') ?? '';
   set modelDir(String v) => _prefs.setString('modelDir', v);

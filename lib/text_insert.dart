@@ -84,17 +84,36 @@ class TextInserter {
   /// (in that case the transcript stays in UrVoice's editor).
   static Future<bool> typeTranscript(String text) async {
     if (!Platform.isWindows) return false;
-    if (_targetHwnd == 0 || text.isEmpty) return false;
+    if (text.isEmpty) return false;
+    // Type where the cursor is RIGHT NOW: if the user is already typing
+    // in another window, that window is the target. Otherwise fall back
+    // to the last window they clicked into.
+    final hwnd = _currentTarget();
+    if (hwnd == 0) return false;
     try {
-      if (!_bringToFront(_targetHwnd)) return false;
+      if (!_bringToFront(hwnd)) return false;
       // Give the target window a moment to take focus.
       await Future.delayed(const Duration(milliseconds: 200));
-      if (GetForegroundWindow() != _targetHwnd) return false;
+      if (GetForegroundWindow() != hwnd) return false;
       final sent = _typeUnicode(text);
       return sent;
     } catch (_) {
       return false;
     }
+  }
+
+  /// The window to type into: the foreground window now (when it is not
+  /// UrVoice itself), otherwise the last tracked window.
+  static int _currentTarget() {
+    try {
+      final fg = GetForegroundWindow();
+      if (fg != 0 && fg != _ourHwnd) {
+        _targetHwnd = fg;
+        _targetTitle = _windowTitle(fg);
+        return fg;
+      }
+    } catch (_) {}
+    return _targetHwnd;
   }
 
   static bool _bringToFront(int hwnd) {

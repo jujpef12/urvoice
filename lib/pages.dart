@@ -143,15 +143,42 @@ class _HomePageState extends State<HomePage> {
                 ),
               const SizedBox(height: 16),
               Center(
+                child: Wrap(
+                  spacing: 8,
+                  children: [
+                    ChoiceChip(
+                      label: const Text('Live dictation'),
+                      selected: app.settings.dictationMode == 'live',
+                      onSelected: app.canRecord
+                          ? (_) => setState(
+                              () => app.settings.dictationMode = 'live')
+                          : null,
+                    ),
+                    ChoiceChip(
+                      label: const Text('Single recording'),
+                      selected: app.settings.dictationMode == 'single',
+                      onSelected: app.canRecord
+                          ? (_) => setState(
+                              () => app.settings.dictationMode = 'single')
+                          : null,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 4),
+              Center(
+                child: Text(
+                  app.settings.dictationMode == 'live'
+                      ? 'Speak once — words keep appearing where your cursor is'
+                      : 'Record once, stop, then get the transcription',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Center(
                 child: RecordButton(
                   state: state,
-                  onTap: () async {
-                    if (isRecording || isPaused) {
-                      await app.stopRecording();
-                    } else if (app.canRecord) {
-                      await app.startRecording();
-                    }
-                  },
+                  onTap: app.toggleRecording,
                 ),
               ),
               const SizedBox(height: 12),
@@ -169,7 +196,9 @@ class _HomePageState extends State<HomePage> {
               Center(
                 child: Text(
                   isRecording
-                      ? 'Listening… speak Bengali, English or mixed'
+                      ? (app.isLive
+                          ? 'Live — your words appear where your cursor is'
+                          : 'Listening… speak Bengali, English or mixed')
                       : isPaused
                           ? 'Paused'
                           : 'Microphone level',
@@ -181,13 +210,13 @@ class _HomePageState extends State<HomePage> {
                 alignment: WrapAlignment.center,
                 spacing: 8,
                 children: [
-                  if (isRecording)
+                  if (isRecording && !app.isLive)
                     FilledButton.icon(
                       onPressed: app.pauseRecording,
                       icon: const Icon(Icons.pause),
                       label: const Text('Pause'),
                     ),
-                  if (isPaused)
+                  if (isPaused && !app.isLive)
                     FilledButton.icon(
                       onPressed: app.resumeRecording,
                       icon: const Icon(Icons.play_arrow),
@@ -197,7 +226,9 @@ class _HomePageState extends State<HomePage> {
                     FilledButton.icon(
                       onPressed: app.stopRecording,
                       icon: const Icon(Icons.stop),
-                      label: const Text('Stop & Transcribe'),
+                      label: Text(app.isLive
+                          ? 'Stop live dictation'
+                          : 'Stop & Transcribe'),
                     ),
                     OutlinedButton.icon(
                       onPressed: app.cancelRecording,
@@ -1040,6 +1071,26 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
                 ),
               ]),
+              _section(context, 'Dictation mode', [
+                ListTile(
+                  title: const Text('How recording works'),
+                  subtitle: const Text(
+                      'Live dictation: speak once and words keep appearing where your cursor is, in short chunks. '
+                      'Single recording: record once, stop, then get the whole transcription.'),
+                  trailing: DropdownButton<String>(
+                    value: s.dictationMode,
+                    items: const [
+                      DropdownMenuItem(
+                          value: 'live', child: Text('Live')),
+                      DropdownMenuItem(
+                          value: 'single', child: Text('Single')),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setState(() => s.dictationMode = v);
+                    },
+                  ),
+                ),
+              ]),
               _section(context, 'Voice typing', [
                 SwitchListTile(
                   title: const Text('Type the text where my cursor is'),
@@ -1116,7 +1167,7 @@ class _SettingsPageState extends State<SettingsPage> {
               ]),
               _section(context, 'About', [
                 const ListTile(
-                  title: Text('UrVoice 1.0.1'),
+                  title: Text('UrVoice 1.0.2'),
                   subtitle: Text(
                       'Offline AI voice-to-text for Windows.\nEngine: whisper.cpp (local Whisper) • Languages: Bengali, English, auto-detect'),
                 ),
@@ -1187,15 +1238,7 @@ class FloatingPill extends StatelessWidget {
           message: 'Click: speak / stop • Double-click: open UrVoice • '
               'Ctrl+Alt+U: hide bubble',
           child: GestureDetector(
-            onTap: busy
-                ? null
-                : () async {
-                    if (isRecording || isPaused) {
-                      await app.stopRecording();
-                    } else if (app.canRecord) {
-                      await app.startRecording();
-                    }
-                  },
+            onTap: busy ? null : app.toggleRecording,
             onDoubleTap: () => app.setCompactMode(false),
             child: Container(
               width: 72,

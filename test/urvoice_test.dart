@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:urvoice/app_state.dart';
 import 'package:urvoice/whisper.dart';
 
 void main() {
@@ -31,6 +32,27 @@ void main() {
     expect(restored.processingSeconds, 1.2);
   });
 
+  test('live dictation cuts segments at pauses, not mid-word', () {
+    // Never cut before 2s, even in silence.
+    expect(
+        shouldCutSegment(segmentSeconds: 1.0, silentSeconds: 1.5), isFalse);
+    // A 1.2s pause after 2s of speech ends the segment.
+    expect(
+        shouldCutSegment(segmentSeconds: 3.0, silentSeconds: 1.2), isTrue);
+    // A short pause does not cut.
+    expect(
+        shouldCutSegment(segmentSeconds: 3.0, silentSeconds: 0.5), isFalse);
+    // 8s always cuts, even without a pause.
+    expect(
+        shouldCutSegment(segmentSeconds: 8.0, silentSeconds: 0.0), isTrue);
+  });
+
+  test('silent live segments are discarded, not transcribed', () {
+    expect(isSilentSegment(0.0), isTrue);
+    expect(isSilentSegment(0.05), isTrue);
+    expect(isSilentSegment(0.5), isFalse);
+  });
+
   test('illegal-instruction exit code is recognised', () {
     // The exact code the user saw on his PC: whisper-cli built with
     // AVX2 crashes with STATUS_ILLEGAL_INSTRUCTION (0xC000001D) on a
@@ -40,5 +62,12 @@ void main() {
     expect(isIllegalInstructionExitCode(0), isFalse);
     expect(isIllegalInstructionExitCode(1), isFalse);
     expect(isIllegalInstructionExitCode(-1073741515), isFalse);
+  });
+
+  test('live transcript accumulates chunks with spaces', () {
+    expect(joinLiveTranscript('', 'আমার সোনার বাংলা'), 'আমার সোনার বাংলা');
+    expect(joinLiveTranscript('আমার সোনার বাংলা', 'আমি তোমায় ভালোবাসি'),
+        'আমার সোনার বাংলা আমি তোমায় ভালোবাসি');
+    expect(joinLiveTranscript('hello ', ' world'), 'hello world');
   });
 }

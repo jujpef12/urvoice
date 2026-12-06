@@ -50,6 +50,54 @@ extension RecordingStateLabel on RecordingState {
   }
 }
 
+// ------------------------------------------------------------------
+// Live dictation: continuous speech, cut into short segments that are
+// transcribed one after another and typed at the cursor as they finish.
+// Whisper itself is not a streaming engine, so segments are the honest
+// way to get "speak and it keeps writing" with a fully offline engine.
+// ------------------------------------------------------------------
+
+/// Microphone level below this counts as silence (0.0..1.0, from real
+/// input amplitude; ~-48 dBFS).
+const double liveSilenceLevel = 0.10;
+
+/// Silence lasting this long ends the current segment.
+const double liveSilenceCutSeconds = 1.2;
+
+/// A segment is never cut before this long (avoids one-word fragments).
+const double liveMinSegmentSeconds = 2.0;
+
+/// A segment is always cut by this long, even mid-sentence, so words
+/// keep flowing instead of waiting for a pause.
+const double liveMaxSegmentSeconds = 8.0;
+
+/// A segment whose loudest moment stays below this had no real speech
+/// in it — it is discarded, never transcribed (Whisper can hallucinate
+/// words out of pure silence/noise).
+const double liveMinSpeechLevel = 0.10;
+
+/// Should the current live segment be cut now?
+bool shouldCutSegment({
+  required double segmentSeconds,
+  required double silentSeconds,
+}) {
+  if (segmentSeconds < liveMinSegmentSeconds) return false;
+  if (silentSeconds >= liveSilenceCutSeconds) return true;
+  return segmentSeconds >= liveMaxSegmentSeconds;
+}
+
+/// True when a segment contains no real speech.
+bool isSilentSegment(double maxLevel) => maxLevel < liveMinSpeechLevel;
+
+/// Appends one transcribed chunk to the running live transcript.
+String joinLiveTranscript(String existing, String addition) {
+  final a = existing.trim();
+  final b = addition.trim();
+  if (a.isEmpty) return b;
+  if (b.isEmpty) return a;
+  return '$a $b';
+}
+
 /// Central app state: recording, transcription, microphones, models,
 /// history, settings and the floating widget.
 class AppState extends ChangeNotifier with WindowListener {
@@ -122,6 +170,24 @@ class AppState extends ChangeNotifier with WindowListener {
   // ---- history ----
   List<TranscriptionResult> history = [];
 
+  // ---- live dictation ----
+  bool liveMode = false;
+  String liveTranscript = '';
+  final List<_LiveSegment> _liveQueue = [];
+  bool _liveProcessing = false;
+  bool _liveStopping = false;
+  bool _liveStopFailed = false;
+  bool _cuttingSegment = false;
+  Stopwatch? _segmentStopwatch;
+  DateTime? _lastLoudAt;
+  double _segmentMaxLevel = 0;
+  double _liveTotalRecordingSeconds = 0;
+  double _liveTotalProcessingSeconds = 0;
+  int _liveFailedSegments = 0;
+  Future<void>? _liveDrainFuture;
+
+  bool get isLive => liveMode;
+
   // ---- floating widget ----
   bool compactMode = false;
   bool hotkeysAvailable = false;
@@ -142,6 +208,26 @@ class AppState extends ChangeNotifier with WindowListener {
     windowManager.addListener(this);
     _levelSub = _recorder.levelController.stream.listen((level) {
       micLevel = level;
+      // Live dictation: watch for pauses. A pause ends the current
+      // segment so its words can be transcribed and typed right away.
+      if (liveMode && state == RecordingState.recording) {
+        if (level > _segmentMaxLevel) _segmentMaxLevel = level;
+        final now = DateTime.now();
+        if (level >= liveSilenceLevel) {
+          _lastLoudAt = now;
+        } else if (_lastLoudAt != null && !_cuttingSegment) {
+          final segmentSeconds =
+              (_segmentStopwatch?.elapsedMilliseconds ?? 0) / 1000.0;
+          final silentSeconds =
+              now.difference(_lastLoudAt!).inMilliseconds / 1000.0;
+          if (shouldCutSegment(
+            segmentSeconds: segmentSeconds,
+            silentSeconds: silentSeconds,
+          )) {
+            unawaited(_cutSegment());
+          }
+        }
+      }
       notifyListeners();
     });
     await refreshMicrophones();
@@ -288,6 +374,30 @@ class AppState extends ChangeNotifier with WindowListener {
   // ------------------------------------------------------------------
   // Recording
   // ------------------------------------------------------------------
+  /// Starts dictation in the mode the user picked: live (continuous —
+  /// speak and words appear where the cursor is) or single (record
+  /// once, then transcribe).
+  Future<void> startDictation() async {
+    if (!canRecord) return;
+    if (settings.dictationMode == 'live') {
+      await startLiveDictation();
+    } else {
+      await startRecording();
+    }
+  }
+
+  /// Toggles recording: stops whatever is running, otherwise starts
+  /// dictation in the picked mode. Used by the record button, the
+  /// floating bubble and the global hotkey.
+  Future<void> toggleRecording() async {
+    if (state == RecordingState.recording ||
+        state == RecordingState.paused) {
+      await stopRecording();
+    } else if (canRecord) {
+      await startDictation();
+    }
+  }
+
   Future<void> startRecording() async {
     if (!canRecord) return;
     _setState(RecordingState.initializing,
@@ -356,6 +466,14 @@ class AppState extends ChangeNotifier with WindowListener {
   }
 
   Future<void> cancelRecording() async {
+    if (liveMode) {
+      await cancelLiveDictation();
+      return;
+    }
+    await _cancelSingleRecording();
+  }
+
+  Future<void> _cancelSingleRecording() async {
     if (state != RecordingState.recording &&
         state != RecordingState.paused) {
       return;
@@ -369,6 +487,14 @@ class AppState extends ChangeNotifier with WindowListener {
   }
 
   Future<void> stopRecording() async {
+    if (liveMode) {
+      await stopLiveDictation();
+      return;
+    }
+    await _stopSingleRecording();
+  }
+
+  Future<void> _stopSingleRecording() async {
     if (state != RecordingState.recording &&
         state != RecordingState.paused) {
       return;
@@ -394,6 +520,237 @@ class AppState extends ChangeNotifier with WindowListener {
     await _transcribe(path, _lastRecordingSeconds);
   }
 
+  // ------------------------------------------------------------------
+  // Live dictation (continuous)
+  // ------------------------------------------------------------------
+  Future<void> startLiveDictation() async {
+    if (!canRecord) return;
+    _setState(RecordingState.initializing, 'Starting live dictation…');
+    errorMessage = null;
+    transcript = '';
+    liveTranscript = '';
+    lastResult = null;
+    transcribeProgress = 0;
+    _liveQueue.clear();
+    _liveStopping = false;
+    _liveStopFailed = false;
+    _liveFailedSegments = 0;
+    _liveTotalRecordingSeconds = 0;
+    _liveTotalProcessingSeconds = 0;
+
+    try {
+      final ok = await _recorder.hasPermission();
+      if (!ok) {
+        throw Exception(
+            'Microphone access was denied. Allow microphone access in Windows Settings → Privacy → Microphone, then try again.');
+      }
+      if (microphones.isEmpty) await refreshMicrophones();
+      if (microphones.isEmpty) {
+        throw Exception(
+            'No microphone found. Please connect a microphone and try again.');
+      }
+      liveMode = true;
+      // Session timer (shown as the elapsed time); each segment has
+      // its own stopwatch for the cut rules.
+      _recordingStopwatch = Stopwatch()..start();
+      _elapsedTimer?.cancel();
+      _elapsedTimer = Timer.periodic(
+        const Duration(milliseconds: 200),
+        (_) {
+          elapsedSeconds =
+              (_recordingStopwatch?.elapsedMilliseconds ?? 0) / 1000.0;
+          notifyListeners();
+        },
+      );
+      await _startSegment();
+      _setState(RecordingState.recording,
+          'Live dictation — speak, your words appear where your cursor is.');
+    } catch (e) {
+      liveMode = false;
+      _setError('Could not start live dictation: ${_friendlyError(e)}');
+    }
+  }
+
+  Future<void> _startSegment() async {
+    _segmentMaxLevel = 0;
+    _lastLoudAt = DateTime.now();
+    _segmentStopwatch = Stopwatch()..start();
+    final deviceId = settings.micId.isEmpty ? null : settings.micId;
+    try {
+      await _recorder.start(deviceId: deviceId);
+    } catch (_) {
+      // The recorder can need a beat right after a stop — retry once.
+      await Future.delayed(const Duration(milliseconds: 300));
+      await _recorder.start(deviceId: deviceId);
+    }
+  }
+
+  /// Ends the current segment: its audio is queued for transcription
+  /// while the next segment starts recording right away, so speaking
+  /// never pauses for transcription.
+  Future<void> _cutSegment() async {
+    if (_cuttingSegment || !liveMode) return;
+    if (state != RecordingState.recording) return;
+    _cuttingSegment = true;
+    try {
+      final segmentSeconds =
+          (_segmentStopwatch?.elapsedMilliseconds ?? 0) / 1000.0;
+      _segmentStopwatch?.stop();
+      String? path;
+      try {
+        path = await _recorder.stop();
+      } catch (_) {
+        path = null;
+      }
+      micLevel = 0;
+      if (path != null &&
+          segmentSeconds >= 1.0 &&
+          !isSilentSegment(_segmentMaxLevel)) {
+        _liveTotalRecordingSeconds += segmentSeconds;
+        _liveQueue.add(_LiveSegment(path, segmentSeconds));
+        unawaited(_processLiveQueue());
+      }
+      // Keep going with the next segment unless we are stopping.
+      if (liveMode && !_liveStopping) {
+        try {
+          await _startSegment();
+        } catch (_) {
+          await stopLiveDictation();
+        }
+      }
+    } finally {
+      _cuttingSegment = false;
+    }
+  }
+
+  /// Transcribes queued live segments strictly in order and types each
+  /// finished chunk at the cursor. One bad chunk is skipped; three bad
+  /// chunks in a row stop live dictation with an error.
+  Future<void> _processLiveQueue() async {
+    if (_liveProcessing) return;
+    _liveProcessing = true;
+    try {
+      while (_liveQueue.isNotEmpty && liveMode) {
+        final seg = _liveQueue.removeAt(0);
+        try {
+          final result = await _runTranscription(seg.wavPath, seg.seconds);
+          _liveFailedSegments = 0;
+          _liveTotalProcessingSeconds += result.processingSeconds;
+          liveTranscript = joinLiveTranscript(liveTranscript, result.text);
+          transcript = liveTranscript;
+          lastResult = result;
+          // Type this chunk where the cursor is, if enabled. The
+          // transcript also accumulates in UrVoice's editor.
+          if (Platform.isWindows && settings.autoInsertText && liveMode) {
+            await TextInserter.typeTranscript(result.text);
+          }
+          notifyListeners();
+        } catch (_) {
+          _liveFailedSegments++;
+          if (_liveFailedSegments >= 3) {
+            _liveStopping = true;
+            _liveStopFailed = true;
+          }
+        }
+      }
+    } finally {
+      _liveProcessing = false;
+    }
+    // Stopping was requested (by the user or by repeated failures) —
+    // finish it now that the queue is empty.
+    if (_liveStopping && liveMode) {
+      unawaited(stopLiveDictation());
+    }
+  }
+
+  Future<void> _drainLiveQueue() async {
+    while (_liveQueue.isNotEmpty || _liveProcessing || _cuttingSegment) {
+      await Future.delayed(const Duration(milliseconds: 150));
+    }
+  }
+
+  Future<void> stopLiveDictation() async {
+    if (!liveMode) return;
+    if (_liveDrainFuture != null) {
+      await _liveDrainFuture;
+      return;
+    }
+    _liveStopping = true;
+    _liveDrainFuture = _stopLiveDictationImpl();
+    await _liveDrainFuture;
+    _liveDrainFuture = null;
+  }
+
+  Future<void> _stopLiveDictationImpl() async {
+    // Cut the final segment first (state is still "recording" here).
+    await _cutSegment();
+    _setState(RecordingState.stopping, 'Finishing live dictation…');
+    await _drainLiveQueue();
+    await _finishLiveStop(failed: _liveStopFailed);
+  }
+
+  Future<void> _finishLiveStop({required bool failed}) async {
+    _elapsedTimer?.cancel();
+    _recordingStopwatch?.stop();
+    _segmentStopwatch?.stop();
+    elapsedSeconds = 0;
+    micLevel = 0;
+    final text = liveTranscript.trim();
+    if (text.isNotEmpty && settings.historyEnabled) {
+      final entry = TranscriptionResult(
+        text: text,
+        language: settings.language,
+        modelId: settings.modelId,
+        modelName: modelInfoForId(settings.modelId).displayName,
+        recordingSeconds: _liveTotalRecordingSeconds,
+        processingSeconds: _liveTotalProcessingSeconds,
+        timestamp: DateTime.now(),
+      );
+      lastResult = entry;
+      transcript = text;
+      await historyStore.add(
+        entry,
+        retentionDays: settings.historyRetentionDays,
+      );
+      await refreshHistory();
+    }
+    liveMode = false;
+    _liveStopping = false;
+    _liveStopFailed = false;
+    _liveQueue.clear();
+    if (failed) {
+      _setError(
+          'Live dictation stopped: transcription kept failing. Check the Models tab — the speech engine or model may be missing.');
+    } else if (text.isEmpty) {
+      _setState(
+          RecordingState.idle, 'Live dictation stopped — nothing was said.');
+    } else {
+      _setState(RecordingState.done,
+          'Live dictation stopped — ${text.length} characters. Saved to History.');
+    }
+  }
+
+  Future<void> cancelLiveDictation() async {
+    if (!liveMode) return;
+    _liveStopping = true;
+    _elapsedTimer?.cancel();
+    _recordingStopwatch?.stop();
+    _segmentStopwatch?.stop();
+    try {
+      await _recorder.cancel();
+    } catch (_) {}
+    _liveQueue.clear();
+    liveTranscript = '';
+    transcript = '';
+    lastResult = null;
+    liveMode = false;
+    _liveStopping = false;
+    _liveStopFailed = false;
+    elapsedSeconds = 0;
+    micLevel = 0;
+    _setState(RecordingState.idle, 'Live dictation cancelled.');
+  }
+
   bool get hasLastRecording => _lastWavPath != null;
 
   Future<void> retryTranscription() async {
@@ -409,45 +766,9 @@ class AppState extends ChangeNotifier with WindowListener {
   Future<void> _transcribe(String wavPath, double recordingSeconds) async {
     _setState(RecordingState.processing, 'Processing audio…');
     try {
-      if (!engineAvailable || whisperExePath == null) {
-        await refreshEngine();
-      }
-      if (whisperExePath == null) {
-        throw Exception(
-            'Speech engine (whisper-cli) was not found. It should be installed next to UrVoice.exe — please reinstall UrVoice, or set a custom engine path in Settings.');
-      }
-      final modelPath = await activeModelPath();
-      if (modelPath == null) {
-        final info = modelInfoForId(settings.modelId);
-        throw Exception(
-            'Model "${info.displayName}" is not installed. Open the Models tab and download it first.');
-      }
       _setState(RecordingState.transcribing,
           'Transcribing with ${modelInfoForId(settings.modelId).displayName}…');
-      // The compatible engine is the fallback when the fast engine
-      // crashes on an older processor (illegal instruction).
-      final fallbackExe =
-          settings.engineVariant == 'compat' ? null : whisperCompatExePath;
-      var usedCompat = whisperExePath == whisperCompatExePath;
-      final result = await _engine.transcribe(
-        whisperExe: whisperExePath!,
-        fallbackExe: fallbackExe,
-        modelFile: modelPath,
-        wavPath: wavPath,
-        language: settings.language,
-        recordingSeconds: recordingSeconds,
-        onFallback: (_) {
-          usedCompat = true;
-          // Remember: this PC needs the compatible engine. Next time it
-          // is used directly, without crashing first.
-          settings.engineVariant = 'compat';
-        },
-        onProgress: (p) {
-          transcribeProgress = p;
-          notifyListeners();
-        },
-      );
-      engineInUse = usedCompat ? 'compat' : 'fast';
+      final result = await _runTranscription(wavPath, recordingSeconds);
       lastResult = result;
       transcript = result.text;
       transcribeProgress = 1.0;
@@ -476,6 +797,50 @@ class AppState extends ChangeNotifier with WindowListener {
     } catch (e) {
       _setError('Transcription failed: ${_friendlyError(e)}');
     }
+  }
+
+  /// One transcription run against the engine (with compatible-engine
+  /// fallback). Shared by single-shot recording and live dictation.
+  Future<TranscriptionResult> _runTranscription(
+      String wavPath, double recordingSeconds) async {
+    if (!engineAvailable || whisperExePath == null) {
+      await refreshEngine();
+    }
+    if (whisperExePath == null) {
+      throw Exception(
+          'Speech engine (whisper-cli) was not found. It should be installed next to UrVoice.exe — please reinstall UrVoice, or set a custom engine path in Settings.');
+    }
+    final modelPath = await activeModelPath();
+    if (modelPath == null) {
+      final info = modelInfoForId(settings.modelId);
+      throw Exception(
+          'Model "${info.displayName}" is not installed. Open the Models tab and download it first.');
+    }
+    // The compatible engine is the fallback when the fast engine
+    // crashes on an older processor (illegal instruction).
+    final fallbackExe =
+        settings.engineVariant == 'compat' ? null : whisperCompatExePath;
+    var usedCompat = whisperExePath == whisperCompatExePath;
+    final result = await _engine.transcribe(
+      whisperExe: whisperExePath!,
+      fallbackExe: fallbackExe,
+      modelFile: modelPath,
+      wavPath: wavPath,
+      language: settings.language,
+      recordingSeconds: recordingSeconds,
+      onFallback: (_) {
+        usedCompat = true;
+        // Remember: this PC needs the compatible engine. Next time it
+        // is used directly, without crashing first.
+        settings.engineVariant = 'compat';
+      },
+      onProgress: (p) {
+        transcribeProgress = p;
+        notifyListeners();
+      },
+    );
+    engineInUse = usedCompat ? 'compat' : 'fast';
+    return result;
   }
 
   void acceptTranscript() {
@@ -621,14 +986,7 @@ class AppState extends ChangeNotifier with WindowListener {
       if (recordKey != null) {
         await hotKeyManager.register(
           recordKey,
-          keyDownHandler: (_) async {
-            if (state == RecordingState.recording ||
-                state == RecordingState.paused) {
-              await stopRecording();
-            } else if (canRecord) {
-              await startRecording();
-            }
-          },
+          keyDownHandler: (_) async => toggleRecording(),
         );
       }
       final toggleKey =
@@ -673,4 +1031,12 @@ class AppState extends ChangeNotifier with WindowListener {
     if (s.startsWith('Exception: ')) s = s.substring('Exception: '.length);
     return s;
   }
+}
+
+/// One finished live-dictation segment waiting to be transcribed.
+class _LiveSegment {
+  _LiveSegment(this.wavPath, this.seconds);
+
+  final String wavPath;
+  final double seconds;
 }
