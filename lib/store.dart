@@ -14,6 +14,11 @@ class SettingsStore {
 
   static Future<SettingsStore> load() async {
     final prefs = await SharedPreferences.getInstance();
+    // v1.0.1: the show/hide widget shortcut changed from Ctrl+Shift+U
+    // to Ctrl+Alt+U. Users who never changed it get the new default.
+    if (prefs.getString('toggleHotkey') == 'ctrl_shift_u') {
+      await prefs.setString('toggleHotkey', 'ctrl_alt_u');
+    }
     return SettingsStore(prefs);
   }
 
@@ -68,8 +73,20 @@ class SettingsStore {
   String get recordHotkey => _prefs.getString('recordHotkey') ?? 'ctrl_shift_r';
   set recordHotkey(String v) => _prefs.setString('recordHotkey', v);
 
-  String get toggleHotkey => _prefs.getString('toggleHotkey') ?? 'ctrl_shift_u';
+  // Show/hide the floating bubble. Default Ctrl+Alt+U (v1.0.1).
+  String get toggleHotkey => _prefs.getString('toggleHotkey') ?? 'ctrl_alt_u';
   set toggleHotkey(String v) => _prefs.setString('toggleHotkey', v);
+
+  // Type the finished transcript into the window where the cursor was
+  // (Notepad, Word, browser…). Off keeps text only inside UrVoice.
+  bool get autoInsertText => _prefs.getBool('autoInsertText') ?? true;
+  set autoInsertText(bool v) => _prefs.setBool('autoInsertText', v);
+
+  // Speech engine variant: 'auto' | 'fast' | 'compat'.
+  // 'auto' uses the fast (AVX2) engine and falls back to the compatible
+  // engine when the PC's processor does not support it.
+  String get engineVariant => _prefs.getString('engineVariant') ?? 'auto';
+  set engineVariant(String v) => _prefs.setString('engineVariant', v);
 
   // Custom model storage folder (empty = default Documents/UrVoice/models)
   String get modelDir => _prefs.getString('modelDir') ?? '';

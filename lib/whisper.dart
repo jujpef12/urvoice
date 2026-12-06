@@ -129,6 +129,16 @@ class TranscriptionResult {
   }
 }
 
+/// Windows exit code for "illegal instruction" (NTSTATUS 0xC000001D).
+/// A whisper-cli built with AVX2 crashes with exactly this code on a PC
+/// whose processor does not support AVX2 — the speech engine never
+/// starts, so there is no stderr to read.
+const int illegalInstructionExitCode = -1073741795;
+
+/// True when [code] is the illegal-instruction crash above.
+bool isIllegalInstructionExitCode(int code) =>
+    code == illegalInstructionExitCode;
+
 /// Runs the bundled whisper.cpp `whisper-cli` binary as a subprocess.
 /// This is genuine local, offline speech recognition — audio never
 /// leaves the computer.
@@ -168,9 +178,28 @@ class WhisperEngine {
     return null;
   }
 
+  /// Finds the compatible whisper-cli (built without AVX/AVX2, for older
+  /// processors). Bundled by CI in `whisper-bin-compat/` next to the exe.
+  /// Returns null when it is not bundled (or a custom exe is in use).
+  Future<String?> locateCompatibleExecutable({String? customPath}) async {
+    if (customPath != null && customPath.isNotEmpty) return null;
+    if (!Platform.isWindows) return null;
+    try {
+      final exeDir = File(Platform.resolvedExecutable).parent;
+      final compat =
+          File('${exeDir.path}/whisper-bin-compat/whisper-cli.exe');
+      if (await compat.exists()) return compat.path;
+    } catch (_) {}
+    return null;
+  }
+
   /// Transcribes [wavPath] (16 kHz mono WAV) with [modelFile].
   /// [language] is 'bn', 'en' or 'auto'.
   /// Calls [onProgress] with 0.0..1.0 when whisper.cpp reports progress.
+  /// When [fallbackExe] is given and the main engine crashes with an
+  /// illegal-instruction error (older CPU without AVX2), the transcription
+  /// is automatically retried once with the compatible engine and
+  /// [onFallback] is called with the engine path that worked.
   /// Throws on failure with a human-readable message.
   Future<TranscriptionResult> transcribe({
     required String whisperExe,
@@ -178,6 +207,8 @@ class WhisperEngine {
     required String wavPath,
     required String language,
     required double recordingSeconds,
+    String? fallbackExe,
+    void Function(String exePath)? onFallback,
     void Function(double progress)? onProgress,
   }) async {
     final wav = File(wavPath);
@@ -191,56 +222,20 @@ class WhisperEngine {
           'Speech model not found. Please download a model first (Models tab).');
     }
 
-    final tempDir = await getTemporaryDirectory();
-    final outBase =
-        '${tempDir.path}/urvoice_out_${DateTime.now().millisecondsSinceEpoch}';
     final started = DateTime.now();
-
-    final args = <String>[
-      '-m', modelFile,
-      '-f', wavPath,
-      '-l', language,
-      '-otxt',
-      '-of', outBase,
-      '-nt', // no timestamps in the text output
-      '-pp', // print progress to stderr
-    ];
-
-    late Process proc;
-    try {
-      proc = await Process.start(whisperExe, args, runInShell: false);
-    } catch (e) {
-      throw Exception('Could not start the speech engine ($e). '
-          'Is whisper-cli installed next to UrVoice?');
-    }
-    _process = proc;
-
-    final stderrBuf = StringBuffer();
-    final progressRe = RegExp(r'progress\s*=\s*(\d+)%');
-    proc.stderr.transform(utf8.decoder).listen((chunk) {
-      stderrBuf.write(chunk);
-      final m = progressRe.allMatches(chunk).toList();
-      if (m.isNotEmpty && onProgress != null) {
-        final pct = int.tryParse(m.last.group(1) ?? '') ?? 0;
-        onProgress(pct / 100.0);
-      }
-    });
-    // Drain stdout so the process never blocks on a full pipe.
-    proc.stdout.drain<void>();
-
-    final exitCode = await proc.exitCode;
-    _process = null;
+    await _runWithFallback(
+      whisperExe: whisperExe,
+      fallbackExe: fallbackExe,
+      modelFile: modelFile,
+      wavPath: wavPath,
+      language: language,
+      onProgress: onProgress,
+      onFallback: onFallback,
+    );
     final processingSeconds =
         DateTime.now().difference(started).inMilliseconds / 1000.0;
-
-    if (exitCode != 0) {
-      final err = stderrBuf.toString();
-      final tail = err.length > 500 ? err.substring(err.length - 500) : err;
-      throw Exception(
-          'Speech recognition failed (exit $exitCode). $tail'.trim());
-    }
-
-    final outFile = File('$outBase.txt');
+    // _runWithFallback leaves the output file path in _lastOutBase.
+    final outFile = File('$_lastOutBase.txt');
     if (!await outFile.exists()) {
       throw Exception(
           'Speech engine finished but produced no text. Try speaking louder or closer to the microphone.');
@@ -283,6 +278,115 @@ class WhisperEngine {
     );
   }
 
+  String? _lastOutBase;
+
+  /// Runs whisper-cli once, retrying with [fallbackExe] on an
+  /// illegal-instruction crash. Returns the exe path that produced output.
+  Future<String> _runWithFallback({
+    required String whisperExe,
+    required String? fallbackExe,
+    required String modelFile,
+    required String wavPath,
+    required String language,
+    required void Function(String exePath)? onFallback,
+    required void Function(double progress)? onProgress,
+  }) async {
+    try {
+      return await _runOnce(
+        whisperExe: whisperExe,
+        modelFile: modelFile,
+        wavPath: wavPath,
+        language: language,
+        onProgress: onProgress,
+      );
+    } on _IllegalInstructionCrash {
+      if (fallbackExe == null || fallbackExe == whisperExe) {
+        throw Exception(
+            'The speech engine crashed on this computer (illegal instruction). '
+            'This usually means the processor is too old for the fast engine — '
+            'use the compatible engine from the Models tab.');
+      }
+      // Older CPU: retry with the compatible engine.
+      try {
+        final used = await _runOnce(
+          whisperExe: fallbackExe,
+          modelFile: modelFile,
+          wavPath: wavPath,
+          language: language,
+          onProgress: onProgress,
+        );
+        onFallback?.call(fallbackExe);
+        return used;
+      } on _IllegalInstructionCrash {
+        throw Exception(
+            'The speech engine crashed on this computer (illegal instruction), '
+            'even with the compatible engine. This PC may be too old to run '
+            'local speech recognition.');
+      }
+    }
+  }
+
+  /// One whisper-cli run. Throws [_IllegalInstructionCrash] when the
+  /// process dies with the illegal-instruction exit code.
+  Future<String> _runOnce({
+    required String whisperExe,
+    required String modelFile,
+    required String wavPath,
+    required String language,
+    required void Function(double progress)? onProgress,
+  }) async {
+    final tempDir = await getTemporaryDirectory();
+    final outBase =
+        '${tempDir.path}/urvoice_out_${DateTime.now().millisecondsSinceEpoch}';
+    _lastOutBase = outBase;
+
+    final args = <String>[
+      '-m', modelFile,
+      '-f', wavPath,
+      '-l', language,
+      '-otxt',
+      '-of', outBase,
+      '-nt', // no timestamps in the text output
+      '-pp', // print progress to stderr
+    ];
+
+    late Process proc;
+    try {
+      proc = await Process.start(whisperExe, args, runInShell: false);
+    } catch (e) {
+      throw Exception('Could not start the speech engine ($e). '
+          'Is whisper-cli installed next to UrVoice?');
+    }
+    _process = proc;
+
+    final stderrBuf = StringBuffer();
+    final progressRe = RegExp(r'progress\s*=\s*(\d+)%');
+    proc.stderr.transform(utf8.decoder).listen((chunk) {
+      stderrBuf.write(chunk);
+      final m = progressRe.allMatches(chunk).toList();
+      if (m.isNotEmpty && onProgress != null) {
+        final pct = int.tryParse(m.last.group(1) ?? '') ?? 0;
+        onProgress(pct / 100.0);
+      }
+    });
+    // Drain stdout so the process never blocks on a full pipe.
+    proc.stdout.drain<void>();
+
+    final exitCode = await proc.exitCode;
+    _process = null;
+
+    if (exitCode != 0) {
+      if (isIllegalInstructionExitCode(exitCode)) {
+        throw _IllegalInstructionCrash();
+      }
+      final err = stderrBuf.toString();
+      final tail = err.length > 500 ? err.substring(err.length - 500) : err;
+      throw Exception(
+          'Speech recognition failed (exit $exitCode). $tail'.trim());
+    }
+    return whisperExe;
+  }
+
   /// Cancels a running transcription.
   void cancel() {
     try {
@@ -291,6 +395,10 @@ class WhisperEngine {
     _process = null;
   }
 }
+
+/// Internal marker: whisper-cli died with the illegal-instruction exit
+/// code (0xC000001D) — its AVX2 code cannot run on this processor.
+class _IllegalInstructionCrash implements Exception {}
 
 /// Downloads, verifies, lists and deletes Whisper models.
 class ModelManager {

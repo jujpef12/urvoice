@@ -564,8 +564,34 @@ class _ModelsPageState extends State<ModelsPage> {
                   title: const Text('Local speech engine'),
                   subtitle: Text(
                     app.engineAvailable
-                        ? 'whisper-cli found:\n${app.whisperExePath}'
+                        ? 'whisper-cli found:\n${app.whisperExePath}\n${app.engineVariantDescription}'
                         : 'whisper-cli was NOT found. Transcription needs whisper-cli next to UrVoice.exe. Reinstall UrVoice or set a custom path in Settings.',
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Card(
+                child: ListTile(
+                  title: const Text('Speech engine'),
+                  subtitle: const Text(
+                      'Auto uses the fast engine and falls back to the compatible one on older processors. '
+                      'If transcription ever fails with an "illegal instruction" error, pick Compatible.'),
+                  trailing: DropdownButton<String>(
+                    value: app.settings.engineVariant,
+                    items: const [
+                      DropdownMenuItem(
+                          value: 'auto', child: Text('Auto')),
+                      DropdownMenuItem(
+                          value: 'fast', child: Text('Fast')),
+                      DropdownMenuItem(
+                          value: 'compat', child: Text('Compatible')),
+                    ],
+                    onChanged: (v) async {
+                      if (v != null) {
+                        app.settings.engineVariant = v;
+                        await app.refreshEngine();
+                      }
+                    },
                   ),
                 ),
               ),
@@ -981,6 +1007,13 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
               ]),
               _section(context, 'Floating widget', [
+                const ListTile(
+                  title: Text('A small mic bubble'),
+                  subtitle: Text(
+                      'The widget is just a small round mic icon that floats above other windows. '
+                      'Click it to start/stop recording, double-click it to open the full window, '
+                      'and press Ctrl+Alt+U to show or hide it.'),
+                ),
                 SwitchListTile(
                   title: const Text('Start in floating widget mode'),
                   value: s.compactOnStart,
@@ -1005,6 +1038,16 @@ class _SettingsPageState extends State<SettingsPage> {
                         ? 'Expand to full window'
                         : 'Switch to floating widget'),
                   ),
+                ),
+              ]),
+              _section(context, 'Voice typing', [
+                SwitchListTile(
+                  title: const Text('Type the text where my cursor is'),
+                  subtitle: const Text(
+                      'After transcription, UrVoice types the text into the window where your cursor was — '
+                      'Notepad, Word, your browser, anywhere. Turn off to keep the text only inside UrVoice.'),
+                  value: s.autoInsertText,
+                  onChanged: (v) => setState(() => s.autoInsertText = v),
                 ),
               ]),
               _section(context, 'Keyboard shortcuts', [
@@ -1073,7 +1116,7 @@ class _SettingsPageState extends State<SettingsPage> {
               ]),
               _section(context, 'About', [
                 const ListTile(
-                  title: Text('UrVoice 1.0.0'),
+                  title: Text('UrVoice 1.0.1'),
                   subtitle: Text(
                       'Offline AI voice-to-text for Windows.\nEngine: whisper.cpp (local Whisper) • Languages: Bengali, English, auto-detect'),
                 ),
@@ -1105,9 +1148,13 @@ class _SettingsPageState extends State<SettingsPage> {
 }
 
 // ======================================================================
-// FLOATING WIDGET (compact pill)
+// FLOATING WIDGET (tiny mic bubble, 72x72)
 // ======================================================================
 
+/// A small round mic bubble that floats above all other windows.
+/// Single click: start/stop recording. Double-click: open the full
+/// UrVoice window. Ctrl+Alt+U shows/hides the bubble. The bubble is the
+/// whole window (72x72) — no text, no level meter, just the mic.
 class FloatingPill extends StatelessWidget {
   const FloatingPill({super.key});
 
@@ -1124,116 +1171,73 @@ class FloatingPill extends StatelessWidget {
             state == RecordingState.stopping ||
             state == RecordingState.processing ||
             state == RecordingState.transcribing;
-        final isTranscribing = state == RecordingState.transcribing ||
-            state == RecordingState.processing;
 
-        return Container(
-          decoration: BoxDecoration(
-            color: Theme.of(context).colorScheme.surface,
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(
-              color: isRecording
-                  ? Colors.red
-                  : Theme.of(context).colorScheme.primary,
-              width: 2,
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.35),
-                blurRadius: 16,
-                offset: const Offset(0, 4),
-              ),
-            ],
-          ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            child: Row(
-              children: [
-                GestureDetector(
-                  onTap: busy
-                      ? null
-                      : () async {
-                          if (isRecording || isPaused) {
-                            await app.stopRecording();
-                          } else if (app.canRecord) {
-                            await app.startRecording();
-                          }
-                        },
-                  child: Container(
-                    width: 52,
-                    height: 52,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: (isRecording ? Colors.red : Theme.of(context).colorScheme.primary)
-                          .withValues(alpha: 0.18),
+        final Color color;
+        if (isRecording) {
+          color = Colors.red;
+        } else if (isPaused) {
+          color = Colors.orange;
+        } else if (state == RecordingState.error) {
+          color = Colors.red;
+        } else {
+          color = Theme.of(context).colorScheme.primary;
+        }
+
+        return Tooltip(
+          message: 'Click: speak / stop • Double-click: open UrVoice • '
+              'Ctrl+Alt+U: hide bubble',
+          child: GestureDetector(
+            onTap: busy
+                ? null
+                : () async {
+                    if (isRecording || isPaused) {
+                      await app.stopRecording();
+                    } else if (app.canRecord) {
+                      await app.startRecording();
+                    }
+                  },
+            onDoubleTap: () => app.setCompactMode(false),
+            child: Container(
+              width: 72,
+              height: 72,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: Theme.of(context).colorScheme.surface,
+                border: Border.all(color: color, width: 2.5),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.4),
+                    blurRadius: 12,
+                    offset: const Offset(0, 3),
+                  ),
+                  if (isRecording)
+                    BoxShadow(
+                      color: Colors.red.withValues(alpha: 0.35),
+                      blurRadius: 20,
+                      spreadRadius: 2,
                     ),
-                    child: busy
-                        ? const Padding(
-                            padding: EdgeInsets.all(14),
-                            child: CircularProgressIndicator(strokeWidth: 2.5),
-                          )
-                        : Icon(
-                            isRecording
-                                ? Icons.stop
-                                : isPaused
-                                    ? Icons.play_arrow
-                                    : Icons.mic,
-                            color: isRecording
-                                ? Colors.red
-                                : Theme.of(context).colorScheme.primary,
-                            size: 28,
-                          ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text(
-                        state.label,
-                        style: Theme.of(context)
-                            .textTheme
-                            .titleSmall
-                            ?.copyWith(fontWeight: FontWeight.bold),
-                      ),
-                      if (isRecording || isPaused)
-                        Text(
-                          formatDuration(app.elapsedSeconds),
-                          style: Theme.of(context).textTheme.bodyMedium,
-                        )
-                      else if (isTranscribing)
-                        Text(
-                          app.transcribeProgress > 0
-                              ? '${(app.transcribeProgress * 100).round()}%'
-                              : 'Working…',
-                          style: Theme.of(context).textTheme.bodyMedium,
-                        )
-                      else
-                        const Text('UrVoice — click mic to speak'),
-                      const SizedBox(height: 2),
-                      SizedBox(
-                        height: 14,
-                        child: LevelMeter(
-                          level: isRecording ? app.micLevel : 0.0,
-                          height: 14,
+                ],
+              ),
+              child: Center(
+                child: busy
+                    ? SizedBox(
+                        width: 28,
+                        height: 28,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 3,
+                          color: color,
                         ),
+                      )
+                    : Icon(
+                        isRecording
+                            ? Icons.stop
+                            : isPaused
+                                ? Icons.play_arrow
+                                : Icons.mic,
+                        color: color,
+                        size: 32,
                       ),
-                    ],
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Expand to full window',
-                  icon: const Icon(Icons.open_in_full),
-                  onPressed: () => app.setCompactMode(false),
-                ),
-                IconButton(
-                  tooltip: 'Hide (Ctrl+Shift+U to show again)',
-                  icon: const Icon(Icons.visibility_off),
-                  onPressed: app.toggleWidgetVisibility,
-                ),
-              ],
+              ),
             ),
           ),
         );

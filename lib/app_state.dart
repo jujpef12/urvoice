@@ -10,6 +10,7 @@ import 'package:window_manager/window_manager.dart';
 
 import 'recorder.dart';
 import 'store.dart';
+import 'text_insert.dart';
 import 'whisper.dart';
 
 enum RecordingState {
@@ -89,10 +90,34 @@ class AppState extends ChangeNotifier with WindowListener {
 
   // ---- engine / models ----
   String? whisperExePath;
+  String? whisperCompatExePath;
   bool engineAvailable = false;
+  /// Engine that produced the last transcription: 'fast' | 'compat' | ''.
+  String engineInUse = '';
   List<File> installedModels = [];
   int installedModelsBytes = 0;
   bool modelsLoading = false;
+
+  /// Human-readable engine status for the Models tab.
+  String get engineVariantDescription {
+    final variant = settings.engineVariant;
+    final compat = whisperCompatExePath != null;
+    final inUse = engineInUse.isEmpty
+        ? 'not used yet'
+        : engineInUse == 'compat'
+            ? 'compatible engine'
+            : 'fast engine';
+    switch (variant) {
+      case 'compat':
+        return 'Using the compatible engine (older PCs). Engine in use: $inUse.';
+      case 'fast':
+        return 'Using the fast engine only (needs a modern processor). Engine in use: $inUse.';
+      default:
+        return 'Auto — fast engine, compatible fallback'
+            '${compat ? '' : ' (compatible engine not bundled)'}'
+            '. Engine in use: $inUse.';
+    }
+  }
 
   // ---- history ----
   List<TranscriptionResult> history = [];
@@ -124,6 +149,7 @@ class AppState extends ChangeNotifier with WindowListener {
     await refreshModels();
     await refreshHistory();
     await _registerHotkeys();
+    TextInserter.startTracking();
     if (settings.autoCleanupTemp) {
       unawaited(cleanupTempRecordings());
     }
@@ -136,6 +162,7 @@ class AppState extends ChangeNotifier with WindowListener {
   @override
   void dispose() {
     windowManager.removeListener(this);
+    TextInserter.stopTracking();
     _elapsedTimer?.cancel();
     _levelSub?.cancel();
     _recorder.dispose();
@@ -182,10 +209,22 @@ class AppState extends ChangeNotifier with WindowListener {
   // Engine + models
   // ------------------------------------------------------------------
   Future<void> refreshEngine() async {
-    whisperExePath = await _engine.locateExecutable(
-      customPath:
-          settings.whisperExePath.isEmpty ? null : settings.whisperExePath,
-    );
+    final customPath =
+        settings.whisperExePath.isEmpty ? null : settings.whisperExePath;
+    final fast = await _engine.locateExecutable(customPath: customPath);
+    whisperCompatExePath =
+        await _engine.locateCompatibleExecutable(customPath: customPath);
+    // Pick the engine per the user's variant setting.
+    switch (settings.engineVariant) {
+      case 'compat':
+        whisperExePath = whisperCompatExePath ?? fast;
+        break;
+      case 'fast':
+        whisperExePath = fast ?? whisperCompatExePath;
+        break;
+      default: // 'auto'
+        whisperExePath = fast ?? whisperCompatExePath;
+    }
     engineAvailable = whisperExePath != null;
     notifyListeners();
   }
@@ -385,17 +424,30 @@ class AppState extends ChangeNotifier with WindowListener {
       }
       _setState(RecordingState.transcribing,
           'Transcribing with ${modelInfoForId(settings.modelId).displayName}…');
+      // The compatible engine is the fallback when the fast engine
+      // crashes on an older processor (illegal instruction).
+      final fallbackExe =
+          settings.engineVariant == 'compat' ? null : whisperCompatExePath;
+      var usedCompat = whisperExePath == whisperCompatExePath;
       final result = await _engine.transcribe(
         whisperExe: whisperExePath!,
+        fallbackExe: fallbackExe,
         modelFile: modelPath,
         wavPath: wavPath,
         language: settings.language,
         recordingSeconds: recordingSeconds,
+        onFallback: (_) {
+          usedCompat = true;
+          // Remember: this PC needs the compatible engine. Next time it
+          // is used directly, without crashing first.
+          settings.engineVariant = 'compat';
+        },
         onProgress: (p) {
           transcribeProgress = p;
           notifyListeners();
         },
       );
+      engineInUse = usedCompat ? 'compat' : 'fast';
       lastResult = result;
       transcript = result.text;
       transcribeProgress = 1.0;
@@ -406,10 +458,21 @@ class AppState extends ChangeNotifier with WindowListener {
         );
         await refreshHistory();
       }
-      _setState(
-        RecordingState.done,
-        'Done in ${result.processingSeconds.toStringAsFixed(1)}s — ${result.text.length} characters recognized.',
-      );
+      // Type the text where the cursor was (Notepad, Word, browser…).
+      // The transcript also stays in UrVoice's editor either way.
+      var typed = false;
+      var typeAttempted = false;
+      if (Platform.isWindows &&
+          settings.autoInsertText &&
+          TextInserter.hasTarget) {
+        typeAttempted = true;
+        typed = await TextInserter.typeTranscript(result.text);
+      }
+      final doneMessage =
+          'Done in ${result.processingSeconds.toStringAsFixed(1)}s — ${result.text.length} characters recognized.'
+          '${typed ? ' Typed where your cursor was.' : ''}'
+          '${typeAttempted && !typed ? ' Could not type into the other window — the text is in the editor, press Copy.' : ''}';
+      _setState(RecordingState.done, doneMessage);
     } catch (e) {
       _setError('Transcription failed: ${_friendlyError(e)}');
     }
@@ -442,12 +505,18 @@ class AppState extends ChangeNotifier with WindowListener {
     try {
       if (compact) {
         final pos = await _compactPosition();
+        // IMPORTANT: the main window's minimum size is 720x520 — the
+        // bubble can only shrink below that after lowering the minimum.
+        // (This was the bug that made the "floating widget" a giant
+        // black rectangle.)
+        await windowManager.setMinimumSize(const Size(72, 72));
         await windowManager.setAsFrameless();
         await windowManager.setAlwaysOnTop(true);
-        await windowManager.setSize(const Size(360, 118));
+        await windowManager.setSize(const Size(72, 72));
         await windowManager.setPosition(pos);
         await windowManager.setSkipTaskbar(false);
       } else {
+        await windowManager.setMinimumSize(const Size(720, 520));
         await windowManager.setTitleBarStyle(TitleBarStyle.normal);
         await windowManager.setAlwaysOnTop(false);
         await windowManager.setSize(const Size(1080, 720));
@@ -466,7 +535,7 @@ class AppState extends ChangeNotifier with WindowListener {
       }
       final display = await screenRetriever.getPrimaryDisplay();
       final size = display.size;
-      return Offset(size.width - 380, size.height - 200);
+      return Offset(size.width - 100, size.height - 180);
     } catch (_) {
       return const Offset(1200, 700);
     }

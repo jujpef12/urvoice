@@ -30,4 +30,15 @@ void main() {
     expect(restored.recordingSeconds, 4.5);
     expect(restored.processingSeconds, 1.2);
   });
+
+  test('illegal-instruction exit code is recognised', () {
+    // The exact code the user saw on his PC: whisper-cli built with
+    // AVX2 crashes with STATUS_ILLEGAL_INSTRUCTION (0xC000001D) on a
+    // processor without AVX2. The app must detect this and fall back
+    // to the compatible engine instead of showing a bare exit code.
+    expect(isIllegalInstructionExitCode(-1073741795), isTrue);
+    expect(isIllegalInstructionExitCode(0), isFalse);
+    expect(isIllegalInstructionExitCode(1), isFalse);
+    expect(isIllegalInstructionExitCode(-1073741515), isFalse);
+  });
 }

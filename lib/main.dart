@@ -96,13 +96,13 @@ class _AppShellState extends State<AppShell> {
       animation: app,
       builder: (context, _) {
         if (app.compactMode) {
-          // Floating widget: frameless pill, draggable anywhere.
+          // Floating widget: a tiny 72x72 mic bubble, draggable anywhere.
+          // The window is exactly the bubble — no padding, no text.
           return Material(
             color: Colors.transparent,
             child: DragToMoveArea(
               child: Container(
                 color: Colors.transparent,
-                padding: const EdgeInsets.all(6),
                 child: const FloatingPill(),
               ),
             ),

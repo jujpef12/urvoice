@@ -42,6 +42,14 @@ jobs:
           cmake -S whisper.cpp -B whisper.cpp/build -DWHISPER_BUILD_EXAMPLES=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build whisper.cpp/build --config Release --target whisper-cli -j 4
 
+      - name: Build whisper-cli (compatible, no AVX2 — for older PCs)
+        # The fast build above uses AVX2 and crashes with exit -1073741795
+        # (STATUS_ILLEGAL_INSTRUCTION) on processors without AVX2. This
+        # second build disables all AVX/FMA/F16C code so it runs anywhere.
+        run: |
+          cmake -S whisper.cpp -B whisper.cpp/build-compat -DWHISPER_BUILD_EXAMPLES=ON -DCMAKE_BUILD_TYPE=Release -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_AVX512=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_NATIVE=OFF
+          cmake --build whisper.cpp/build-compat --config Release --target whisper-cli -j 4
+
       - name: Bundle engine + Tiny model next to the EXE
         shell: pwsh
         run: |
@@ -51,6 +59,11 @@ jobs:
           Get-ChildItem "whisper.cpp/build/bin/Release/*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $release
           Write-Host "Engine files in Release folder:"
           Get-ChildItem $release -Filter "whisper*" | ForEach-Object { Write-Host " - $($_.Name)" }
+          New-Item -ItemType Directory -Force -Path "$release/whisper-bin-compat" | Out-Null
+          Copy-Item "whisper.cpp/build-compat/bin/Release/whisper-cli.exe" "$release/whisper-bin-compat"
+          Get-ChildItem "whisper.cpp/build-compat/bin/Release/*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$release/whisper-bin-compat"
+          Write-Host "Compatible engine files:"
+          Get-ChildItem "$release/whisper-bin-compat" | ForEach-Object { Write-Host " - $($_.Name)" }
           Write-Host "Downloading Tiny model (75 MB)..."
           Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin" -OutFile "$release/models/ggml-tiny.bin"
           Write-Host "Model size:"
