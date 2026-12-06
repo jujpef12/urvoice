@@ -1,0 +1,36 @@
+name: urvoice
+description: "UrVoice — offline AI voice-to-text for Windows. Speak Bengali or English, get real text with local Whisper."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+
+  # Audio recording (real microphone input, 16 kHz mono PCM for Whisper)
+  record: ^6.1.1
+  # Desktop window control (floating always-on-top widget, frameless mode)
+  window_manager: ^0.4.3
+  screen_retriever: ^0.2.0
+  # Global keyboard shortcuts (Windows)
+  hotkey_manager: ^0.4.1
+  # Settings persistence
+  shared_preferences: ^2.5.3
+  # App documents / temp directories
+  path_provider: ^2.1.5
+  # Model downloads with progress + cancel
+  dio: ^5.9.0
+  # Pick a custom model storage folder
+  file_picker: ^10.3.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

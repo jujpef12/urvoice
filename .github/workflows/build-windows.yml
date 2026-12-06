@@ -1,0 +1,70 @@
+name: Build UrVoice (Windows)
+
+# Builds the UrVoice Flutter app for Windows on a cloud Windows machine,
+# builds the local Whisper speech engine (whisper.cpp) from source,
+# bundles the Tiny offline model, and uploads the ready-to-run folder
+# as a ZIP artifact. No Windows PC is needed to build this.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out UrVoice
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter 3.50.2
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.2'
+          channel: 'stable'
+
+      - name: Build UrVoice for Windows
+        run: |
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter analyze
+          flutter build windows --release
+
+      - name: Check out whisper.cpp v1.9.6
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: v1.9.6
+          path: whisper.cpp
+
+      - name: Build whisper-cli (local speech engine)
+        run: |
+          cmake -S whisper.cpp -B whisper.cpp/build -DWHISPER_BUILD_EXAMPLES=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build whisper.cpp/build --config Release --target whisper-cli -j 4
+
+      - name: Bundle engine + Tiny model next to the EXE
+        shell: pwsh
+        run: |
+          $release = "build/windows/x64/runner/Release"
+          New-Item -ItemType Directory -Force -Path "$release/models" | Out-Null
+          Copy-Item "whisper.cpp/build/bin/Release/whisper-cli.exe" $release
+          Get-ChildItem "whisper.cpp/build/bin/Release/*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $release
+          Write-Host "Engine files in Release folder:"
+          Get-ChildItem $release -Filter "whisper*" | ForEach-Object { Write-Host " - $($_.Name)" }
+          Write-Host "Downloading Tiny model (75 MB)..."
+          Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin" -OutFile "$release/models/ggml-tiny.bin"
+          Write-Host "Model size:"
+          (Get-Item "$release/models/ggml-tiny.bin").Length
+
+      - name: Zip the app folder
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "build/windows/x64/runner/Release/*" -DestinationPath "UrVoice-Windows.zip"
+          (Get-Item "UrVoice-Windows.zip").Length
+
+      - name: Upload UrVoice Windows ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: UrVoice-Windows
+          path: UrVoice-Windows.zip
+          if-no-files-found: error
